@@ -2,6 +2,8 @@
 
 from datetime import datetime
 
+import pytest
+
 from macverdict import insights, report
 from macverdict.checks import evaluate
 from macverdict.collectors import app_name
@@ -70,9 +72,10 @@ def test_heavy_chrome_user_on_8gb():
     found = by_key(insights.build(make_rows(total_gb=8, stress=stress), 8 * GB))
     blame = found["blame"]
     assert blame.level == "attention"
-    assert blame.headline.startswith("Google Chrome was the biggest memory user in 100%")
+    assert blame.headline == "Your slowdowns come with many Chrome pages open at once."
+    assert any("Google Chrome: the biggest" in d and "in 100%" in d for d in blame.details)
     assert any("Also contributing: Slack" in d for d in blame.details)
-    assert any("quit or trim Google Chrome" in d for d in blame.details)
+    assert "Memory Saver" in blame.action
     ram = found["ram"]
     assert ram.level == "attention" and "next Mac should have 16 GB" in ram.headline
 
@@ -90,17 +93,17 @@ def test_battery_forecast_with_dated_eta():
                      battery=lambda i, frac: {"cycle_count": 100 + round(15 * frac), "health_percent": 90.0,
                                               "max_capacity_percent": 90})
     b = insights.battery_forecast(rows)
-    assert "reaches 80% capacity around" in b.headline
+    assert "reaches 80% capacity around" in b.subline
     assert any("3.5 cycles a week" in d for d in b.details)
     assert any("faster than Apple's rating" in d for d in b.details)
 
 
 def test_battery_without_history_is_undated_and_consumed_battery_flagged():
     b = insights.battery_forecast(make_rows(days=1))
-    assert b.headline.startswith("Healthy: 96% capacity") and "dated forecast" in b.details[-1]
+    assert b.subline.startswith("Roughly") and "dated forecast" in b.details[-1]
     worn = insights.battery_forecast(make_rows(days=1, battery=lambda i, f: {"health_percent": 78.0,
                                                                              "max_capacity_percent": 78}))
-    assert worn.level == "attention" and "consumed" in worn.headline
+    assert worn.level == "attention" and "consumed" in worn.subline
 
 
 def test_air_throttling_names_the_busy_app():
@@ -139,7 +142,7 @@ def test_report_shows_insights():
         r.update(score=100, mem_percent=50.0, disk_free_percent=50.0, battery_percent=70.0, battery_health=96)
     snap = make_snapshot()
     page = report.build(rows, snap, evaluate(snap), 2, insights.build(rows, 16 * GB, "MacBook Air"))
-    assert "<h2>Insights</h2>" in page and "16 GB is plenty" in page
+    assert "What macverdict found" in page and "16 GB is plenty" in page
 
 
 # --- v0.1.1 regressions, from a real week of data -----------------------------------------
@@ -172,9 +175,9 @@ def test_battery_noise_is_not_reported_as_wear():
     rows = make_rows(days=7, per_day=24, battery=lambda i, f: {
         "cycle_count": 74, "max_capacity_percent": 100, "health_percent": noisy[i % len(noisy)]})
     b = insights.battery_forecast(rows)
-    assert b.headline == "Healthy: 100% capacity, with too little wear to measure yet."
+    assert b.subline == "Healthy, with too little wear to forecast yet."
     assert any("drifts by about" in d for d in b.details)
-    assert not any("more cycles" in d for d in [b.headline, *b.details])
+    assert not any("more cycles" in d for d in [b.headline, b.subline, *b.details])
 
 
 def _battery_rows(**fields):
@@ -183,19 +186,19 @@ def _battery_rows(**fields):
 
 
 def _claims_wear(insight):
-    return any(s in " ".join([insight.headline, *insight.details]) for s in ("faster than", "reaches 80%"))
+    return any(s in " ".join([insight.headline, insight.subline, *insight.details]) for s in ("faster than", "reaches 80%"))
 
 
 def test_disagreeing_capacity_figures_hold_back_the_forecast():
     # From a real M5 Air: raw 96.7%, nominal 99.5%, 99 cycles.
     b = insights.battery_forecast(_battery_rows(health_percent=96.7, nominal_percent=99.5))
-    assert "too early to forecast" in b.headline and not _claims_wear(b)
+    assert "too early to forecast" in b.subline and not _claims_wear(b)
     assert any("96.7%" in d and "nominal capacity says 99.5%" in d for d in b.details)
 
 
 def test_history_without_nominal_capacity_is_held_back_too():
     b = insights.battery_forecast(_battery_rows(health_percent=96.7))
-    assert "too early to forecast" in b.headline and not _claims_wear(b)
+    assert "too early to forecast" in b.subline and not _claims_wear(b)
     assert any("maximum capacity says 100.0%" in d for d in b.details)
 
 
@@ -205,15 +208,48 @@ def test_nominal_capacity_takes_over_from_old_samples():
     for r in rows[-4:]:
         r["snapshot"]["battery"]["nominal_percent"] = 96.0
     b = insights.battery_forecast(rows)
-    assert "reaches 80% capacity around" in b.headline
+    assert "reaches 80% capacity around" in b.subline
     assert any("faster than Apple's rating: 4.0%" in d for d in b.details)
 
 
 def test_fast_wear_needs_both_figures():
     b = insights.battery_forecast(_battery_rows(health_percent=96.0, nominal_percent=98.3))
-    assert "reaches 80% capacity around" in b.headline
+    assert "reaches 80% capacity around" in b.subline
     assert not any("faster than" in d for d in b.details)
     assert any("1.7% to 4.0%" in d for d in b.details)
+
+
+@pytest.mark.parametrize("fields,capacity", [
+    ({"health_percent": 99.8}, 100),                                            # healthy
+    ({"health_percent": 96.7, "nominal_percent": 99.5}, 100),                   # held back
+    ({"health_percent": 90.0, "max_capacity_percent": 90}, 90),                 # dated forecast
+    ({"health_percent": 78.0, "max_capacity_percent": 78}, 78),                 # consumed
+    ({"health_percent": 95.0, "max_capacity_percent": 4500}, 95),               # capacity in mAh
+])
+def test_battery_always_leads_with_capacity_and_cycles(fields, capacity):
+    b = insights.battery_forecast(_battery_rows(**fields))
+    assert b.headline == f"Battery health: {capacity}% capacity · 99 of 1,000 rated charge cycles used (10%)"
+    assert b.subline
+
+
+def test_battery_with_missing_cycles_or_capacity():
+    b = insights.battery_forecast(_battery_rows(health_percent=95.0, cycle_count=None))
+    assert b.headline == "Battery health: 100% capacity · charge cycles unknown"
+    b = insights.battery_forecast(_battery_rows(health_percent=None, max_capacity_percent=None))
+    assert b.headline.startswith("Battery health: capacity unknown · 99 of 1,000")
+    assert insights.battery_forecast(_battery_rows(health_percent=None, max_capacity_percent=None,
+                                                   cycle_count=None)) is None
+
+
+def test_check_and_report_say_what_cycles_are_out_of():
+    from test_macverdict import make_snapshot
+    snap = make_snapshot(battery__cycle_count=99)
+    found = next(f for f in evaluate(snap) if f.area == "battery")
+    assert found.message == ("100% capacity · 99 of 1,000 rated charge cycles used (10%). "
+                             "Now 80% charged, 30.0°C.")
+    assert "99 of 1,000" in report.build([], snap, [], 7)
+    bare = make_snapshot(battery__cycle_count=None, battery__temperature_c=None)
+    assert "None" not in next(f for f in evaluate(bare) if f.area == "battery").message
 
 
 def test_collector_records_both_capacity_figures(monkeypatch):
@@ -247,3 +283,24 @@ def test_charts_break_across_sleep_and_label_days():
     svg = report._chart(pts)
     assert svg.count("<polyline") == 2
     assert len(report._ticks(pts[0][0], pts[-1][0])) >= 2
+
+
+def test_report_opens_with_a_plain_summary_and_explains_its_numbers():
+    from test_macverdict import make_snapshot
+    calm, rough = make_rows(days=7, per_day=24), make_rows(
+        days=7, per_day=24, stress=lambda i: {"pressure": "warn"} if 48 <= i < 72 else {})
+    for r in calm + rough:
+        r.update(score=90, mem_percent=50.0, disk_free_percent=50.0, battery_percent=70.0, battery_health=96)
+    snap = make_snapshot()
+
+    def page(rows, previous):
+        return report.build(rows, snap, [], 7, insights.build(rows, 16 * GB, "MacBook Air"), previous)
+
+    worse = page(rough, calm)
+    assert "mostly fine, with some slow spells" in worse and "up from 0% in the week before" in worse
+    assert "with 24 of the 24 slow moments" in worse and "What to do" in worse
+    good = page(calm, rough)
+    assert "ran smoothly" in good and "down from 14%" in good and "nothing you need to do" in good
+    assert "the week before" not in page(calm, calm[:5])     # too little to compare with
+    assert good.count('class="why"') == good.count('class="tile"') + good.count("<svg")
+    assert "Battery" not in report.build(calm, make_snapshot(battery=None), [], 7)

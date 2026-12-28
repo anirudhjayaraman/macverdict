@@ -20,6 +20,8 @@ from typing import Any
 
 import psutil
 
+from . import chrome
+
 PRESSURE_LEVELS = {1: "normal", 2: "warn", 4: "critical"}
 THERMAL_STATES = ("nominal", "fair", "serious", "critical")  # NSProcessInfo.ThermalState
 TOP_N = 5
@@ -175,6 +177,8 @@ def _process_table(procs: list[psutil.Process]) -> list[dict[str, Any]]:
                     "cpu_percent": round(p.cpu_percent(None), 1),
                     "rss": p.memory_info().rss,
                 })
+                if rows[-1]["app"] == chrome.APP:
+                    rows[-1]["kind"] = chrome.process_kind(p.cmdline())
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
     return rows
@@ -245,5 +249,6 @@ def collect(interval: float = 1.0) -> dict[str, Any]:
         "top_cpu": sorted(rows, key=lambda r: r["cpu_percent"], reverse=True)[:TOP_N],
         "top_memory": sorted(rows, key=lambda r: r["rss"], reverse=True)[:TOP_N],
         "apps": group_apps(rows),
+        "chrome": chrome.summarize(rows),
         "process_count": len(rows),
     }

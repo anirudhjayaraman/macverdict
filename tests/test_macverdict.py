@@ -80,10 +80,6 @@ def test_storage_roundtrip_and_report(tmp_path, monkeypatch):
     storage.export_csv(rows, tmp_path / "h.csv")
     csv_text = (tmp_path / "h.csv").read_text()
     assert csv_text.count("\n") == 6 and csv_text.startswith("time,ts,")
-    old = copy.deepcopy(base)
-    old["timestamp"] -= 200 * 86400
-    storage.save(conn, old, [], 100)
-    assert storage.prune(conn, keep_days=90) == 1
 
 
 def test_launchd_plist(tmp_path, monkeypatch):

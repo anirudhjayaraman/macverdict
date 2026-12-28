@@ -52,6 +52,9 @@ def info_plist() -> dict:
         "LSMinimumSystemVersion": "12.0",
         "LSUIElement": True,  # no Dock icon or menu bar
         "NSUserNotificationAlertStyle": "banner",
+        # Shown by macOS when site patterns are turned on (see chrome.py).
+        "NSAppleEventsUsageDescription": "macverdict asks Chrome which sites are open, to find what is "
+                                         "open when your Mac slows down. It keeps site names only.",
     }
 
 

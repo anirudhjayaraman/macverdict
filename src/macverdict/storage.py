@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import fcntl
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import shutil
 import sqlite3
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -35,6 +37,23 @@ CREATE TABLE IF NOT EXISTS samples (
     throttled INTEGER,
     snapshot TEXT,
     findings TEXT
+);
+CREATE TABLE IF NOT EXISTS daily (  -- days too old to keep in full; see longterm.py
+    day TEXT PRIMARY KEY,
+    samples INTEGER,
+    slow INTEGER,
+    score_avg REAL,
+    score_min INTEGER,
+    cpu_avg REAL,
+    pressure INTEGER,
+    throttled INTEGER,
+    swap_peak INTEGER,
+    disk_free_percent REAL,
+    battery_temp_peak REAL,
+    battery_raw REAL,
+    battery_nominal REAL,
+    cycles INTEGER,
+    top_app TEXT
 );
 """
 
@@ -63,6 +82,25 @@ def migrate_legacy_history(path: Path) -> bool:
         return False
     shutil.copy2(old, new)
     return True
+
+
+def write_private(path: Path, text: str) -> None:
+    """Replace `path` in one step, readable only by this user."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+@contextmanager
+def lock(name: str):
+    """Keep the recorder and a command typed at the same moment out of each other's way."""
+    with open(data_dir() / f"{name}.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 def stable_python() -> str:
@@ -116,10 +154,14 @@ def save(conn: sqlite3.Connection, snapshot: dict, findings: list, score: int) -
     conn.commit()
 
 
-def load(conn: sqlite3.Connection, days: float = 7, full: bool = False) -> list[dict[str, Any]]:
-    since = time.time() - days * 86400
+def load(conn: sqlite3.Connection, days: float = 7, full: bool = False,
+         skip_days: float = 0) -> list[dict[str, Any]]:
+    """The last `days` of samples, or the `days` before the last `skip_days`."""
+    until = time.time() - skip_days * 86400
+    since = until - days * 86400
     cols = "*" if full else ", ".join(COLUMNS)
-    rows = conn.execute(f"SELECT {cols} FROM samples WHERE ts >= ? ORDER BY ts", (since,)).fetchall()
+    rows = conn.execute(f"SELECT {cols} FROM samples WHERE ts >= ? AND (? = 0 OR ts < ?) ORDER BY ts",
+                        (since, skip_days, until)).fetchall()
     out = []
     for r in rows:
         d = dict(r)
@@ -128,12 +170,6 @@ def load(conn: sqlite3.Connection, days: float = 7, full: bool = False) -> list[
                 d[key] = json.loads(d[key])
         out.append(d)
     return out
-
-
-def prune(conn: sqlite3.Connection, keep_days: float = 90) -> int:
-    cur = conn.execute("DELETE FROM samples WHERE ts < ?", (time.time() - keep_days * 86400,))
-    conn.commit()
-    return cur.rowcount
 
 
 def export_csv(rows: Iterable[dict], path: Path) -> None:

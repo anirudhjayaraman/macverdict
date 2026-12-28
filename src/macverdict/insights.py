@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any
 
+from . import chrome
 from .collectors import app_name
 from .fmt import human_bytes
 
@@ -37,6 +38,8 @@ class Insight:
     level: str  # "good", "ok" or "attention"
     details: list[str] = field(default_factory=list)
     confidence: str = ""
+    subline: str = ""  # a second headline, shown right under the first
+    action: str = ""   # the one thing to do about it
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -125,6 +128,25 @@ def hardware_model() -> str | None:
         return None
 
 
+def battery_capacity(b: dict) -> float | None:
+    """Capacity as System Settings shows it, or else the measured one."""
+    apple = b.get("max_capacity_percent")
+    # Ignore values over 100: some Macs report this field in mAh.
+    return apple if apple is not None and apple <= 100 else b.get("health_percent")
+
+
+def battery_cycles(cycles: int | None) -> str:
+    """Always say what the number is out of: a bare "99 cycles" reads like 99% capacity."""
+    if cycles is None:
+        return "charge cycles unknown"
+    return f"{cycles:,} of {APPLE_CYCLES:,} rated charge cycles used ({_pct(cycles, APPLE_CYCLES)})"
+
+
+def battery_health(capacity: float | None, cycles: int | None) -> str:
+    known = f"{capacity:.0f}% capacity" if capacity is not None else "capacity unknown"
+    return f"{known} · {battery_cycles(cycles)}"
+
+
 # --------------------------------------------------------------------------- 1. blame
 
 def _stress_reasons(row: dict, prev: dict | None) -> set[str]:
@@ -140,6 +162,11 @@ def _stress_reasons(row: dict, prev: dict | None) -> set[str]:
     return reasons
 
 
+def slow_moments(rows: list[dict]) -> list[dict]:
+    """The samples in which the Mac was struggling."""
+    return [r for prev, r in zip([None, *rows], rows) if _stress_reasons(r, prev)]
+
+
 def slowdown_blame(rows: list[dict]) -> Insight:
     """Blame the app that was the single biggest consumer at each slowdown moment.
 
@@ -153,11 +180,13 @@ def slowdown_blame(rows: list[dict]) -> Insight:
     why: dict[str, Counter] = defaultdict(Counter)
     usage: dict[str, list[float]] = defaultdict(list)
     moment_days: list = []
+    chrome_led, calm = [], []
     prev = None
     for row in rows:
         reasons = _stress_reasons(row, prev)
         prev = row
         if not reasons:
+            calm.append(row)
             continue
         moments += 1
         moment_days.append(_day(row["ts"]))
@@ -177,6 +206,8 @@ def slowdown_blame(rows: list[dict]) -> Insight:
                 why[apps[0]["name"]]["CPU"] += 1
                 others.update(a["name"] for a in apps[1:3])
         lead.update(leaders)
+        if chrome.APP in leaders:
+            chrome_led.append(row)
         involved.update((leaders | others))
 
     if not moments:
@@ -192,6 +223,7 @@ def slowdown_blame(rows: list[dict]) -> Insight:
 
     worst, worst_count = lead.most_common(1)[0]
     kind = why[worst].most_common(1)[0][0]
+    level = "attention" if moments / len(rows) >= 0.1 else "ok"
     details = []
     for name, count in lead.most_common(3):
         kinds = " and ".join(k for k, _ in why[name].most_common())
@@ -204,12 +236,15 @@ def slowdown_blame(rows: list[dict]) -> Insight:
     supporting = [n for n, _ in involved.most_common() if n not in lead][:2]
     if supporting:
         details.append("Also contributing: " + ", ".join(supporting) + ".")
-    details.append(f"Biggest win: quit or trim {worst} when your Mac feels slow "
-                   "(fewer tabs, or restart it if it has been open for days).")
+    drill = chrome.pattern(chrome_led, calm) if worst == chrome.APP else None
+    if drill:  # "it's Chrome" is no news; say what was different about Chrome
+        return Insight("blame", title, drill[0], level, drill[1] + details, _confidence(rows), action=drill[2])
+    action = (f"Quit or trim {worst} when your Mac feels slow "
+              "(fewer tabs, or restart it if it has been open for days).")
     return Insight("blame", title,
                    f"{worst} was the biggest {kind} user in {_pct(worst_count, moments)} "
                    f"of your {moments} slowdown moments.",
-                   "attention" if moments / len(rows) >= 0.1 else "ok", details, _confidence(rows))
+                   level, details, _confidence(rows), action=action)
 
 
 # --------------------------------------------------------------------------- 2. RAM verdict
@@ -331,9 +366,17 @@ def battery_forecast(rows: list[dict], now: float | None = None) -> Insight | No
     """
     title = "How long will your battery last?"
     samples = [(r["ts"], _snap(r).get("battery") or {}) for r in rows]
-    samples = [(ts, b) for ts, b in samples if b.get("cycle_count") is not None]
+    samples = [(ts, b) for ts, b in samples if b]
     if not samples:
         return None
+    latest = samples[-1][1]
+    if latest.get("cycle_count") is None:
+        if battery_capacity(latest) is None:
+            return None
+        return Insight("battery", title, f"Battery health: {battery_health(battery_capacity(latest), None)}", "ok",
+                       confidence=_confidence(rows, want_days=14),
+                       subline="No forecast: macOS isn't reporting charge cycles.")
+    samples = [(ts, b) for ts, b in samples if b.get("cycle_count") is not None]
     now = now or time.time()
     ts_last, b = samples[-1]
     cycles = b["cycle_count"]
@@ -341,37 +384,40 @@ def battery_forecast(rows: list[dict], now: float | None = None) -> Insight | No
     recent = [bb["health_percent"] for bb in window if bb.get("health_percent") is not None]
     nominal = [bb["nominal_percent"] for bb in window if bb.get("nominal_percent") is not None]
     apple = b.get("max_capacity_percent")  # what System Settings shows
+    if apple is not None and apple > 100:  # see battery_capacity()
+        apple = None
     raw = statistics.median(recent) if recent else None
     if nominal:
         other, other_name = statistics.median(nominal), "nominal capacity"
     else:
-        # Ignore values over 100: some Macs report this field in mAh.
-        other, other_name = apple if apple is not None and apple <= 100 else None, "maximum capacity"
+        other, other_name = apple, "maximum capacity"
     figures = [f for f in (raw, other) if f is not None]
-    if not figures:
-        return None
-    health, lowest = max(figures), min(figures)
-    shown = apple if apple is not None else round(health)
-    details = [f"Maximum capacity {shown}% after {cycles} cycles "
-               f"(Apple rates batteries for {APPLE_FLOOR:.0f}% at {APPLE_CYCLES} cycles)."]
     confidence = _confidence(rows, want_days=14)
+    if not figures:
+        return Insight("battery", title, f"Battery health: {battery_health(None, cycles)}", "ok",
+                       confidence=confidence, subline="No forecast: macOS isn't reporting capacity.")
+    health, lowest = max(figures), min(figures)
+    # Every outcome leads with the same health line; the forecast goes under it.
+    headline = f"Battery health: {battery_health(apple if apple is not None else health, cycles)}"
+    details: list[str] = []
 
     if (apple if apple is not None else health) <= APPLE_FLOOR:
-        return Insight("battery", title, f"Your battery is at {shown}%: Apple considers it consumed.",
-                       "attention", details + ["A battery replacement will bring back full runtime."], confidence)
+        return Insight("battery", title, headline, "attention", [], confidence,
+                       f"Apple considers a battery consumed at {APPLE_FLOOR:.0f}% capacity.",
+                       "Consider a battery replacement; it will bring back full runtime.")
 
     worn = 100 - health
     if worn < WEAR_NOISE <= 100 - lowest and health - lowest >= WEAR_NOISE:
         details.append(f"The raw full-charge reading says {raw:.1f}%, but {other_name} says {other:.1f}%. "
                        "A forecast waits until both show wear.")
-        return Insight("battery", title, f"{shown}% capacity. macOS's own figures disagree on wear, "
-                       "so it's too early to forecast.", "ok", details, confidence)
+        return Insight("battery", title, headline, "ok", details, confidence,
+                       "It's too early to forecast wear: macOS's own figures disagree.")
     if worn < WEAR_NOISE or cycles < 20:
         if len(recent) > 1 and max(recent) - min(recent) >= 0.5:
             details.append(f"Its measured capacity drifts by about ±{(max(recent) - min(recent)) / 2:.1f}% between "
                            "readings, so a forecast waits until wear is clearly larger than that.")
-        return Insight("battery", title, f"Healthy: {shown}% capacity, with too little wear to measure yet.",
-                       "good", details, confidence)
+        return Insight("battery", title, headline, "good", details, confidence,
+                       "Healthy, with too little wear to forecast yet.")
 
     wear = worn / cycles
     pace = wear / TYPICAL_WEAR_PER_CYCLE
@@ -393,17 +439,16 @@ def battery_forecast(rows: list[dict], now: float | None = None) -> Insight | No
         eta = datetime.fromtimestamp(now + cycles_to_floor / per_day * DAY)
         details.append(f"You use about {per_day * 7:.1f} cycles a week.")
         level = "attention" if (eta.timestamp() - now) / DAY < 365 else "good"
-        headline = f"At your pace, it reaches {APPLE_FLOOR:.0f}% capacity around {eta:%B %Y}."
+        forecast = f"At your pace, it reaches {APPLE_FLOOR:.0f}% capacity around {eta:%B %Y}."
     else:
         level = "good" if health >= 90 else "ok"
-        headline = (f"Healthy: {shown}% capacity, roughly {round(cycles_to_floor, -2):,.0f} "
-                    f"more cycles before {APPLE_FLOOR:.0f}%.")
+        forecast = f"Roughly {round(cycles_to_floor, -2):,.0f} more cycles before {APPLE_FLOOR:.0f}% capacity."
     hot = sum(1 for _, bb in samples if (bb.get("temperature_c") or 0) >= 35)
     if hot / len(samples) >= 0.1:
         details.append(f"The battery was above 35°C in {_pct(hot, len(samples))} of samples; heat is what ages it fastest.")
     if not per_day:
         details.append("A dated forecast appears once there's a week of history with some charging.")
-    return Insight("battery", title, headline, level, details, confidence)
+    return Insight("battery", title, headline, level, details, confidence, forecast)
 
 
 # --------------------------------------------------------------------------- 4. throttling

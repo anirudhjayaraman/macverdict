@@ -8,8 +8,9 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any
 
+from .chrome import REPORT_MARK, SITES_LEAD
 from .fmt import days_label, human_bytes, human_duration
-from .insights import apps_in
+from .insights import APPLE_CYCLES, apps_in, battery_capacity, slow_moments
 
 GB = 1024 ** 3
 
@@ -39,6 +40,10 @@ td,th{text-align:left;padding:6px 4px;border-top:1px solid var(--line);font-size
 .ins .k{color:var(--muted);font-size:13px}.ins .hl{font-size:17px;font-weight:600;margin:4px 0 8px;line-height:1.35}
 .ok-t{color:var(--ok)}.info-t{color:var(--info)}.warn-t{color:var(--warn)}
 .ins ul{margin:0 0 8px;padding-left:18px;font-size:14px}.ins li{margin:3px 0}
+.why{color:var(--muted);font-size:13px;margin:6px 0 0;line-height:1.4}.sec{color:var(--muted);margin:-8px 0 12px;font-size:14px}
+.short p{margin:0 0 8px;font-size:16px}.short .big{font-size:20px;font-weight:600;line-height:1.3}
+.do{border-left:3px solid var(--accent);padding:2px 0 2px 12px;margin:12px 0 0}.do b{display:block;font-size:13px;color:var(--accent)}
+.do ul{margin:4px 0 0;padding-left:18px}.ins .sl{margin:0 0 8px;font-size:15px}
 footer{margin-top:40px;color:var(--muted);font-size:13px}
 """
 
@@ -131,8 +136,44 @@ def _series(rows: list[dict], key: str, scale: float = 1) -> list[tuple[float, f
     return [(r["ts"], r[key] / scale if r[key] is not None else None) for r in rows]
 
 
-def _card(title: str, now: str, chart: str) -> str:
-    return f'<div class="card"><h3>{title}</h3><div class="now">{html.escape(now)}</div>{chart}</div>'
+def _card(title: str, now: str, chart: str, why: str) -> str:
+    return (f'<div class="card"><h3>{title}</h3><div class="now">{html.escape(now)}</div>{chart}'
+            f'<p class="why">{html.escape(why)}</p></div>')
+
+
+def _period(days: float) -> str:
+    return {1: "day", 7: "week", 30: "month"}.get(days, days_label(days))
+
+
+def _in_short(rows: list[dict], previous: list[dict], insights: list, days: float) -> str:
+    """The report in a few sentences, for someone who reads nothing else."""
+    if not rows:
+        return '<div class="card short"><p class="big">There is no history to report on yet.</p></div>'
+    period = _period(days)
+    slow = slow_moments(rows)
+    share = 100 * len(slow) / len(rows)
+    verdict = ("ran smoothly" if share < 5 else "was mostly fine, with some slow spells" if share < 20
+               else "struggled a lot")
+    lines = [f'<p class="big">Your Mac {verdict}.</p>']
+    text = f"It was under strain in {share:.0f}% of the {len(rows)} checks macverdict made"
+    if len(previous) >= 30:
+        before = 100 * len(slow_moments(previous)) / len(previous)
+        change = ("about the same as" if abs(share - before) < 3 else
+                  f"{'up' if share > before else 'down'} from {before:.0f}% in")
+        text += f", {change} the {period} before"
+    lines.append(f"<p>{text}.</p>")
+    by_day = Counter(datetime.fromtimestamp(r["ts"]).date() for r in slow)
+    if by_day and days >= 3:
+        worst, n = by_day.most_common(1)[0]
+        lines.append(f"<p>The roughest day was {worst:%A} {worst.day} {worst:%B}, "
+                     f"with {n} of the {len(slow)} slow moments.</p>")
+    actions = [i.action for i in insights if i.action]
+    if actions:
+        lines.append('<div class="do"><b>What to do</b><ul>'
+                     + "".join(f"<li>{html.escape(a)}</li>" for a in actions) + "</ul></div>")
+    else:
+        lines.append("<p>There is nothing you need to do.</p>")
+    return f'<div class="card short">{"".join(lines)}</div>'
 
 
 def _avg(vals: list[Any]) -> float | None:
@@ -141,7 +182,7 @@ def _avg(vals: list[Any]) -> float | None:
 
 
 def build(rows: list[dict], latest_snapshot: dict, findings: list, days: float,
-          insights: list | None = None) -> str:
+          insights: list | None = None, previous: list[dict] | None = None) -> str:
     sysinfo = latest_snapshot["system"]
     last = rows[-1] if rows else {}
     # Count each app at most once per sample, so no app can exceed the sample count.
@@ -150,35 +191,65 @@ def build(rows: list[dict], latest_snapshot: dict, findings: list, days: float,
                         {a["name"] for a in apps_in(snap, "cpu_percent")[:3] if a["cpu_percent"] >= 10})
     mem_hogs = Counter(name for snap in snaps for name in {a["name"] for a in apps_in(snap, "rss")[:3]})
 
-    def stat(label, value):
-        return f'<div class="tile"><div class="k">{label}</div><div class="v">{value}</div></div>'
+    def stat(label, value, why):
+        return (f'<div class="tile"><div class="k">{label}</div><div class="v">{value}</div>'
+                f'<p class="why">{why}</p></div>')
 
+    def percent(n: int) -> str:
+        return f"{100 * n / len(rows):.0f}%" if rows else "–"
+
+    avg_score = _avg([r.get("score") for r in rows])
     avg_cpu = _avg([r["cpu_percent"] for r in rows])
     peak_swap = max((r["swap_used"] or 0 for r in rows), default=0)
-    throttled = sum(r["throttled"] or 0 for r in rows)
+    battery = latest_snapshot.get("battery") or {}
+    capacity, cycles = battery_capacity(battery), battery.get("cycle_count")
     tiles = "".join([
-        stat("Health score now", last.get("score", "–")),
-        stat(f"Avg CPU ({days:g}d)", f"{avg_cpu:.0f}%" if avg_cpu is not None else "–"),
-        stat("Peak swap", human_bytes(peak_swap)),
-        stat("Battery capacity", f"{last['battery_health']:.0f}%" if last.get("battery_health") else "–"),
-        stat("Throttled samples", f"{throttled} / {len(rows)}"),
-    ])
+        stat("Average health score", f"{avg_score:.0f}" if avg_score is not None else "–",
+             "Out of 100. 85 or more is healthy; below 60 means real trouble."),
+        stat("Memory strain", percent(sum(r.get("pressure") in ("warn", "critical") for r in rows)),
+             "How often macOS was running short of memory. This is what makes a Mac feel slow. Near 0% is ideal."),
+        stat("Most swap used", human_bytes(peak_swap),
+             "When memory is full, macOS parks some of it on the disk, which is slower. "
+             "A little is normal; many GB often means too much is open."),
+        stat("Average processor use", f"{avg_cpu:.0f}%" if avg_cpu is not None else "–",
+             "How busy the chip was. Short bursts to 100% are fine; a high average means something is always working."),
+        stat("Slowed by heat", percent(sum(bool(r["throttled"]) for r in rows)),
+             "How often your Mac slowed itself down to cool off. 0% is ideal."),
+    ] + ([
+        stat("Battery capacity", f"{capacity:.0f}%" if capacity is not None else "–",
+             "How much charge the battery holds compared with when it was new. Below 80%, Apple suggests a replacement."),
+        stat("Charge cycles used", f"{cycles:,} of {APPLE_CYCLES:,}" if cycles is not None else "–",
+             "One cycle is one full battery's worth of use, even over several days. "
+             "This counts use; it is not a health percentage."),
+    ] if battery else []))
 
+    shaded = any(r.get("pressure") in ("warn", "critical") for r in rows)
     charts = "".join([
-        _card("Health score", f"now {last.get('score', '–')}", _chart(_series(rows, "score"), 0, 100, "", "var(--ok)")),
-        _card("CPU", f"now {last.get('cpu_percent', 0):.0f}%", _chart(_series(rows, "cpu_percent"), 0, 100, "%")),
-        _card("Memory used", f"now {last.get('mem_percent', 0):.0f}%, pressure {last.get('pressure')}"
-                            + (" · shaded: memory pressure" if any(r.get("pressure") in ("warn", "critical") for r in rows) else ""),
-              _chart(_series(rows, "mem_percent"), 0, 100, "%", "var(--info)", _pressure_bands(rows))),
+        _card("Health score", f"now {last.get('score', '–')}",
+              _chart(_series(rows, "score"), 0, 100, "", "var(--ok)"),
+              "Everything rolled into one number. Look for dips, then see what else changed at that time."),
+        _card("Memory used", f"now {last.get('mem_percent', 0):.0f}%",
+              _chart(_series(rows, "mem_percent"), 0, 100, "%", "var(--info)", _pressure_bands(rows)),
+              "High is normal: macOS uses spare memory to speed things up."
+              + (" The shaded stretches are what matter, when it was running short." if shaded else
+                 " It never ran short in this period.")),
         _card("Swap used", f"now {human_bytes(last.get('swap_used'))}",
-              _chart(_series(rows, "swap_used", GB), 0, None, " GB", "var(--warn)")),
-        _card("Disk free", f"now {last.get('disk_free_percent', 0):.0f}%",
-              _chart(_series(rows, "disk_free_percent"), 0, 100, "%", "var(--info)")),
+              _chart(_series(rows, "swap_used", GB), 0, None, " GB", "var(--warn)"),
+              "Memory parked on the disk. A steady climb means too much is open. Restarting clears it."),
+        _card("Processor use", f"now {last.get('cpu_percent', 0):.0f}%",
+              _chart(_series(rows, "cpu_percent"), 0, 100, "%"),
+              "Spikes are fine. A line that stays high means an app is working hard in the background."),
+        _card("Free disk space", f"now {last.get('disk_free_percent', 0):.0f}%",
+              _chart(_series(rows, "disk_free_percent"), 0, 100, "%", "var(--info)"),
+              "Keep at least 10–15% free, so macOS has room for swap and updates."),
+    ] + ([
         _card("Battery charge", f"now {last.get('battery_percent') or 0:.0f}%",
-              _chart(_series(rows, "battery_percent"), 0, 100, "%", "var(--ok)")),
+              _chart(_series(rows, "battery_percent"), 0, 100, "%", "var(--ok)"),
+              "How full the battery was. This is not its health."),
         _card("Battery temperature", f"now {last.get('battery_temp_c') or 0:.1f}°C",
-              _chart(_series(rows, "battery_temp_c"), 20, 50, "°", "var(--critical)")),
-    ])
+              _chart(_series(rows, "battery_temp_c"), 20, 50, "°", "var(--critical)"),
+              "Heat ages a battery fastest. Below 35°C is comfortable."),
+    ] if battery else []))
 
     finding_html = "".join(
         f'<div class="f"><span class="pill {f.level}">{f.level}</span><div>{html.escape(f.message)}'
@@ -196,10 +267,13 @@ def build(rows: list[dict], latest_snapshot: dict, findings: list, days: float,
     insight_html = "".join(
         f'<div class="card ins"><div class="k">{html.escape(i.title)}</div>'
         f'<div class="hl {level_class[i.level]}-t">{html.escape(i.headline)}</div>'
+        f'{"<p class=sl>" + html.escape(i.subline) + "</p>" if i.subline else ""}'
         f'<ul>{"".join(f"<li>{html.escape(d)}</li>" for d in i.details)}</ul>'
         f'<div class="adv">{html.escape(i.confidence)}</div></div>'
         for i in insights or [])
-    insight_section = f'<h2>Insights</h2><div class="grid">{insight_html}</div>' if insight_html else ""
+    if any(d.startswith(SITES_LEAD) for i in insights or [] for d in i.details):
+        insight_html += REPORT_MARK  # lets `macverdict chrome sites forget` find this report
+    insight_section = f'<h2>What macverdict found</h2><div class="grid">{insight_html}</div>' if insight_html else ""
 
     span = f"{len(rows)} samples over the last {days_label(days)}" if rows else "no stored history yet"
     uptime = human_duration(latest_snapshot["timestamp"] - sysinfo["boot_time"])
@@ -207,15 +281,18 @@ def build(rows: list[dict], latest_snapshot: dict, findings: list, days: float,
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>macverdict report</title>
 <style>{CSS}</style></head><body><main>
-<h1>macverdict report</h1>
+<h1>Your Mac over the last {_period(days)}</h1>
 <p class="sub">{html.escape(sysinfo.get('chip') or '')} · {html.escape(sysinfo.get('model') or '')} · macOS {html.escape(sysinfo.get('macos') or '')}
 · {human_bytes(sysinfo['memory_total'])} RAM · up {uptime} · {span}</p>
-<div class="tiles">{tiles}</div>
+{_in_short(rows, previous or [], insights or [], days)}
 {insight_section}
-<h2>Right now</h2><div class="card">{finding_html}</div>
-<h2>Trends</h2><div class="grid">{charts}</div>
-<h2>Repeat offenders</h2><div class="grid">
-<div class="card"><h3>Most often hogging CPU</h3>{table(offenders, f"Samples in top 3, of {len(snaps)}")}</div>
-<div class="card"><h3>Most often hogging memory</h3>{table(mem_hogs, f"Samples in top 3, of {len(snaps)}")}</div></div>
-<footer>Generated {generated} by macverdict.</footer>
+<h2>Key numbers</h2><div class="tiles">{tiles}</div>
+<h2>How it changed over time</h2>
+<p class="sec">Gaps are times when your Mac was asleep or off.</p><div class="grid">{charts}</div>
+<h2>Which apps use the most</h2>
+<p class="sec">How often each app was among the top three. Being here isn't a problem by itself.</p><div class="grid">
+<div class="card"><h3>Memory</h3>{table(mem_hogs, f"Checks in the top 3, of {len(snaps)}")}</div>
+<div class="card"><h3>Processor</h3>{table(offenders, f"Checks in the top 3, of {len(snaps)}")}</div></div>
+<h2>When this report was made</h2><div class="card">{finding_html}</div>
+<footer>Generated {generated} by macverdict on this Mac. Nothing in it was sent anywhere.</footer>
 </main></body></html>"""

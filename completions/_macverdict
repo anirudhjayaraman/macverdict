@@ -12,6 +12,8 @@ _macverdict() {
     'check:diagnose this Mac right now (default)'
     'insights:why your Mac was slow, RAM verdict, battery forecast, throttling'
     'report:build an HTML report with trends and open it'
+    'chrome:what Chrome is doing when your Mac slows down'
+    'reports:save a report every day, week or month'
     'history:summarise stored samples in the terminal'
     'setup:one-step setup: background recording and alerts'
     'uninstall:stop background recording and remove the alert app'
@@ -46,7 +48,7 @@ _macverdict() {
           _arguments $help $interval \
             '--notify[show a macOS notification on critical findings]' \
             '--quiet[print nothing]' \
-            '--keep-days[delete samples older than this (default 90)]:days:' && ret=0
+            '--keep-days[delete history older than this (default\: keep everything)]:days:' && ret=0
           ;;
         report)
           _arguments $help $interval \
@@ -59,9 +61,33 @@ _macverdict() {
             '--days[days of history to analyse (default 30)]:days:' \
             '--json[print machine-readable JSON]' && ret=0
           ;;
+        chrome)
+          _arguments $help $interval \
+            '--days[days of history to use (default 30)]:days:' \
+            '1:topic:(sites)' \
+            '2:action:(on off status forget)' && ret=0
+          ;;
+        reports)
+          _arguments -C $help \
+            '1:action:(on status now off)' \
+            '*:: :->reports' && ret=0
+          case $state in
+            reports)
+              case $line[1] in
+                on)
+                  _arguments $help \
+                    '--every[how often (default week)]:period:(day week month)' \
+                    '--at[when, e.g. "Mon 09\:00"]:time:' && ret=0
+                  ;;
+              esac
+              ;;
+          esac
+          ;;
         history)
           _arguments $help \
-            '--days[days of history to summarise (default 7)]:days:' && ret=0
+            '--days[days of history to summarise (default 7)]:days:' \
+            '--monthly[one line per month, for all of your history]' \
+            '--keep-days[delete history older than this; 0 keeps everything]:days:' && ret=0
           ;;
         setup)
           _arguments $help \

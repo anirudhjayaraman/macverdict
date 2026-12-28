@@ -121,15 +121,15 @@ def status() -> dict:
     return info
 
 
-def notify(title: str, message: str, open_report: bool = True) -> str:
+def notify(title: str, message: str, open_report: bool = True, on_click: list[str] | None = None) -> str:
     """Show a macOS notification banner and return which backend sent it.
 
     With MacverdictNotifier installed (`macverdict notifier install`), clicking the
-    banner rebuilds and opens the HTML report. Otherwise it falls back to
+    banner rebuilds and opens the HTML report, or runs `on_click`. Otherwise it falls back to
     osascript, whose banners belong to Script Editor (clicking opens Script Editor).
     """
     if notifier.is_installed():
-        on_click = notifier.report_command() if open_report else None
+        on_click = on_click or (notifier.report_command() if open_report else None)
         if notifier.send(title, message, on_click) == "ok":
             return "macverdict"
 

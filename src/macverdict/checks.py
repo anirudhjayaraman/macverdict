@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from .fmt import human_bytes
+from .insights import APPLE_CYCLES, battery_capacity, battery_cycles, battery_health
 
 GB = 1024 ** 3
 LEVELS = ("ok", "info", "warn", "critical")
@@ -54,10 +55,10 @@ def _memory(s: dict) -> list[Finding]:
         out.append(Finding("warn", "memory", "Memory pressure is elevated.",
                            "Close apps you are not using; this is the main cause of slowdowns on 8-16 GB Macs."))
     if swap >= 6 * GB:
-        out.append(Finding("critical", "memory", f"Swap in use: {human_bytes(swap)}.",
+        out.append(Finding("critical", "memory", f"{human_bytes(swap)} of memory is parked on the disk (swap).",
                            "Heavy swapping wears the SSD and slows everything. A restart clears it."))
     elif swap >= 2 * GB:
-        out.append(Finding("warn", "memory", f"Swap in use: {human_bytes(swap)}.",
+        out.append(Finding("warn", "memory", f"{human_bytes(swap)} of memory is parked on the disk (swap).",
                            "Some swapping is normal, but sustained growth means you need more free RAM."))
     if not out:
         out.append(Finding("ok", "memory", f"Memory pressure {level or 'n/a'}, {m['percent']:.0f}% used, "
@@ -87,12 +88,12 @@ def _battery(s: dict) -> list[Finding]:
     if not b:
         return []
     out = []
-    health = b.get("max_capacity_percent") or b.get("health_percent")
+    health = battery_capacity(b)
     if health is not None and health < 80:
         out.append(Finding("warn", "battery", f"Battery maximum capacity is {health:.0f}%.",
                            "Apple considers batteries below 80% consumed; consider a service appointment."))
-    if (b.get("cycle_count") or 0) >= 1000:
-        out.append(Finding("info", "battery", f"Battery has {b['cycle_count']} cycles (rated for 1000).", ""))
+    if (b.get("cycle_count") or 0) >= APPLE_CYCLES:
+        out.append(Finding("info", "battery", f"Battery: {battery_cycles(b['cycle_count'])}.", ""))
     temp = b.get("temperature_c")
     if temp is not None and temp >= 45:
         out.append(Finding("critical", "battery", f"Battery is hot: {temp:.0f}°C.",
@@ -101,8 +102,8 @@ def _battery(s: dict) -> list[Finding]:
         out.append(Finding("warn", "battery", f"Battery is warm: {temp:.0f}°C.",
                            "The MacBook Air is fanless, so sustained heat leads to throttling."))
     if not out:
-        out.append(Finding("ok", "battery", f"{b['percent']:.0f}% charged, capacity {health}%, "
-                                            f"{b.get('cycle_count')} cycles, {temp}°C."))
+        now = f" Now {b['percent']:.0f}% charged" + (f", {temp}°C." if temp is not None else ".")
+        out.append(Finding("ok", "battery", f"{battery_health(health, b.get('cycle_count'))}.{now}"))
     return out
 
 
