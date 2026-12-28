@@ -77,7 +77,8 @@ def battery() -> dict[str, Any] | None:
         return None  # desktop Mac, no battery
     b = entries[0]
     design = b.get("DesignCapacity")
-    raw_max = b.get("AppleRawMaxCapacity") or b.get("NominalChargeCapacity")
+    nominal = b.get("NominalChargeCapacity")
+    raw_max = b.get("AppleRawMaxCapacity") or nominal
     temp = b.get("Temperature")
     ps = psutil.sensors_battery()
     return {
@@ -89,6 +90,9 @@ def battery() -> dict[str, Any] | None:
         "max_capacity_percent": b.get("MaxCapacity"),
         # Measured full-charge capacity vs. design capacity.
         "health_percent": round(100 * raw_max / design, 1) if design and raw_max else None,
+        # macOS's nominal capacity vs. design. It can sit points away from the raw reading above,
+        # so the wear forecast needs both.
+        "nominal_percent": round(100 * nominal / design, 1) if design and nominal else None,
         "design_capacity_mah": design,
         "full_charge_capacity_mah": raw_max,
         "temperature_c": round(temp / 100, 1) if temp else None,

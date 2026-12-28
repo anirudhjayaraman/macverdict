@@ -177,6 +177,55 @@ def test_battery_noise_is_not_reported_as_wear():
     assert not any("more cycles" in d for d in [b.headline, *b.details])
 
 
+def _battery_rows(**fields):
+    return make_rows(days=30, per_day=24, battery=lambda i, frac: {
+        "cycle_count": 85 + round(14 * frac), "max_capacity_percent": 100, **fields})
+
+
+def _claims_wear(insight):
+    return any(s in " ".join([insight.headline, *insight.details]) for s in ("faster than", "reaches 80%"))
+
+
+def test_disagreeing_capacity_figures_hold_back_the_forecast():
+    # From a real M5 Air: raw 96.7%, nominal 99.5%, 99 cycles.
+    b = insights.battery_forecast(_battery_rows(health_percent=96.7, nominal_percent=99.5))
+    assert "too early to forecast" in b.headline and not _claims_wear(b)
+    assert any("96.7%" in d and "nominal capacity says 99.5%" in d for d in b.details)
+
+
+def test_history_without_nominal_capacity_is_held_back_too():
+    b = insights.battery_forecast(_battery_rows(health_percent=96.7))
+    assert "too early to forecast" in b.headline and not _claims_wear(b)
+    assert any("maximum capacity says 100.0%" in d for d in b.details)
+
+
+def test_nominal_capacity_takes_over_from_old_samples():
+    # Both figures show wear, so a constant 100% maximum capacity must not block the forecast.
+    rows = _battery_rows(health_percent=95.0)
+    for r in rows[-4:]:
+        r["snapshot"]["battery"]["nominal_percent"] = 96.0
+    b = insights.battery_forecast(rows)
+    assert "reaches 80% capacity around" in b.headline
+    assert any("faster than Apple's rating: 4.0%" in d for d in b.details)
+
+
+def test_fast_wear_needs_both_figures():
+    b = insights.battery_forecast(_battery_rows(health_percent=96.0, nominal_percent=98.3))
+    assert "reaches 80% capacity around" in b.headline
+    assert not any("faster than" in d for d in b.details)
+    assert any("1.7% to 4.0%" in d for d in b.details)
+
+
+def test_collector_records_both_capacity_figures(monkeypatch):
+    import plistlib
+    from macverdict import collectors
+    raw = plistlib.dumps([{"DesignCapacity": 4629, "AppleRawMaxCapacity": 4477, "NominalChargeCapacity": 4604,
+                           "MaxCapacity": 100, "CycleCount": 99}]).decode()
+    monkeypatch.setattr(collectors, "_run", lambda *a, **k: raw)
+    b = collectors.battery()
+    assert (b["health_percent"], b["nominal_percent"]) == (96.7, 99.5)
+
+
 def test_repeat_offenders_never_exceed_sample_count():
     from test_macverdict import make_snapshot
     rows = make_rows(days=1, per_day=48)

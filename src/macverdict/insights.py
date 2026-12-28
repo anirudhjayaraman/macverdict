@@ -323,6 +323,11 @@ def battery_forecast(rows: list[dict], now: float | None = None) -> Insight | No
     A battery's measured full-charge capacity drifts by a percent or so between
     readings (temperature, charge level, calibration), so health is the median of
     the last few days, and no forecast is made until wear clearly exceeds that drift.
+
+    macOS also reports more than one capacity figure, and they can disagree by several
+    points. Wear only counts once both figures show it, the forecast follows the less
+    worn one, and "faster than Apple's rating" needs both to say so. Samples recorded
+    before nominal_percent existed are compared with max_capacity_percent instead.
     """
     title = "How long will your battery last?"
     samples = [(r["ts"], _snap(r).get("battery") or {}) for r in rows]
@@ -332,12 +337,20 @@ def battery_forecast(rows: list[dict], now: float | None = None) -> Insight | No
     now = now or time.time()
     ts_last, b = samples[-1]
     cycles = b["cycle_count"]
-    recent = [bb["health_percent"] for ts, bb in samples
-              if ts >= ts_last - HEALTH_WINDOW_DAYS * DAY and bb.get("health_percent") is not None]
-    health = statistics.median(recent) if recent else b.get("max_capacity_percent")
-    if health is None:
-        return None
+    window = [bb for ts, bb in samples if ts >= ts_last - HEALTH_WINDOW_DAYS * DAY]
+    recent = [bb["health_percent"] for bb in window if bb.get("health_percent") is not None]
+    nominal = [bb["nominal_percent"] for bb in window if bb.get("nominal_percent") is not None]
     apple = b.get("max_capacity_percent")  # what System Settings shows
+    raw = statistics.median(recent) if recent else None
+    if nominal:
+        other, other_name = statistics.median(nominal), "nominal capacity"
+    else:
+        # Ignore values over 100: some Macs report this field in mAh.
+        other, other_name = apple if apple is not None and apple <= 100 else None, "maximum capacity"
+    figures = [f for f in (raw, other) if f is not None]
+    if not figures:
+        return None
+    health, lowest = max(figures), min(figures)
     shown = apple if apple is not None else round(health)
     details = [f"Maximum capacity {shown}% after {cycles} cycles "
                f"(Apple rates batteries for {APPLE_FLOOR:.0f}% at {APPLE_CYCLES} cycles)."]
@@ -348,6 +361,11 @@ def battery_forecast(rows: list[dict], now: float | None = None) -> Insight | No
                        "attention", details + ["A battery replacement will bring back full runtime."], confidence)
 
     worn = 100 - health
+    if worn < WEAR_NOISE <= 100 - lowest and health - lowest >= WEAR_NOISE:
+        details.append(f"The raw full-charge reading says {raw:.1f}%, but {other_name} says {other:.1f}%. "
+                       "A forecast waits until both show wear.")
+        return Insight("battery", title, f"{shown}% capacity. macOS's own figures disagree on wear, "
+                       "so it's too early to forecast.", "ok", details, confidence)
     if worn < WEAR_NOISE or cycles < 20:
         if len(recent) > 1 and max(recent) - min(recent) >= 0.5:
             details.append(f"Its measured capacity drifts by about ±{(max(recent) - min(recent)) / 2:.1f}% between "
@@ -357,8 +375,14 @@ def battery_forecast(rows: list[dict], now: float | None = None) -> Insight | No
 
     wear = worn / cycles
     pace = wear / TYPICAL_WEAR_PER_CYCLE
-    details.append(f"It's wearing {'slower' if pace < 1 else 'faster'} than Apple's rating: "
-                   f"{wear * 100:.1f}% of capacity per 100 cycles, vs {TYPICAL_WEAR_PER_CYCLE * 100:.0f}% expected.")
+    most_wear = (100 - lowest) / cycles
+    if pace < 1 <= most_wear / TYPICAL_WEAR_PER_CYCLE:
+        details.append(f"macOS's figures disagree on the pace: {wear * 100:.1f}% to {most_wear * 100:.1f}% of capacity "
+                       f"per 100 cycles, vs {TYPICAL_WEAR_PER_CYCLE * 100:.0f}% expected. "
+                       "This forecast uses the lower one.")
+    else:
+        details.append(f"It's wearing {'slower' if pace < 1 else 'faster'} than Apple's rating: {wear * 100:.1f}% of "
+                       f"capacity per 100 cycles, vs {TYPICAL_WEAR_PER_CYCLE * 100:.0f}% expected.")
     # Never assume better than 4x Apple's rating: early wear estimates are rough.
     cycles_to_floor = (health - APPLE_FLOOR) / max(wear, TYPICAL_WEAR_PER_CYCLE / 4)
 
