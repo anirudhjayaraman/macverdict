@@ -8,11 +8,13 @@ One dependency (`psutil`), no sudo, no network access. Python 3.9+, macOS 12+.
 ## Install without Homebrew
 
 ```bash
-uv tool install git+https://github.com/anirudhjayaraman/macverdict
+uv tool install macverdict         # or: pipx install macverdict
 macverdict setup
 ```
 
-pipx works too. Homebrew also installs zsh completion; if Tab does nothing, add
+For the latest code instead, use `uv tool install git+https://github.com/anirudhjayaraman/macverdict`.
+
+Homebrew also installs zsh completion; if Tab does nothing, add
 `autoload -Uz compinit && compinit` to `~/.zshrc`.
 
 ## Development
