@@ -78,8 +78,8 @@ def _days(rows: list[dict]) -> int:
     return len({datetime.fromtimestamp(r["ts"]).date() for r in rows})
 
 
-def pattern(slow: list[dict], calm: list[dict]) -> tuple[str, list[str], str] | None:
-    """(headline, details, advice) on how Chrome differed when the Mac was slow, or None if too little is known."""
+def pattern(slow: list[dict], calm: list[dict]) -> tuple[str, list[str], str, str] | None:
+    """(headline, details, advice, brief) on how Chrome differed when the Mac was slow, or None if too little is known."""
     s = [u for u in map(_usage, slow) if u]
     c = [u for u in map(_usage, calm) if u]
     if len(s) < 10 or len(c) < 30:
@@ -95,11 +95,13 @@ def pattern(slow: list[dict], calm: list[dict]) -> tuple[str, list[str], str] | 
 
     details = []
     if heavy(s) >= 0.5 and heavy(s) >= 1.5 * heavy(c):
+        brief = "One heavy Chrome page"
         headline = "Your slowdowns come with one very heavy Chrome page, not lots of small ones."
         advice = ("When it's slow, open Chrome's Task Manager (Window menu), sort by memory "
                   "and close the page at the top.")
     elif procs >= 1.3 * calm_procs:
         one_page = big and calm_big and med(big) >= 1.25 * med(calm_big)
+        brief = "Many Chrome pages at once"
         headline = ("Your slowdowns come with many Chrome pages open at once"
                     + ("." if one_page or not big else ", not one heavy page."))
         edge = int(sorted(u["processes"] for u in s)[len(s) // 4] // 5 * 5)
@@ -113,6 +115,7 @@ def pattern(slow: list[dict], calm: list[dict]) -> tuple[str, list[str], str] | 
         advice = ("Close or bookmark tabs you aren't using, or turn on Memory Saver in Chrome's "
                   "Performance settings.")
     else:
+        brief = "No clear cause"
         headline = f"{APP} was your biggest app in slowdowns, but it looked much the same the rest of the time."
         advice = "Look at what else was running: Chrome alone doesn't explain these slowdowns."
     details.append(f"In slowdowns: typically {procs:.0f} Chrome processes using {human_bytes(med(u['rss'] for u in s))}. "
@@ -129,7 +132,7 @@ def pattern(slow: list[dict], calm: list[dict]) -> tuple[str, list[str], str] | 
     details += site_patterns(slow, calm)
     if _days(slow) < 5:
         details.append("The slowdowns fell on only a few days, so treat this as an early read.")
-    return headline, details, advice
+    return headline, details, advice, brief
 
 
 # --------------------------------------------------------------------------- 2. site patterns

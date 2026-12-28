@@ -40,6 +40,7 @@ class Insight:
     confidence: str = ""
     subline: str = ""  # a second headline, shown right under the first
     action: str = ""   # the one thing to do about it
+    brief: str = ""    # the answer in a few words, for the top of the report
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -219,7 +220,7 @@ def slowdown_blame(rows: list[dict]) -> Insight:
         return Insight("blame", title, f"No slowdowns recorded in {len(rows)} samples.", "good",
                        [f"Usually your biggest memory user: {top}.",
                         "A slowdown here means memory pressure, swap growing, CPU above 80%, or thermal throttling."],
-                       _confidence(rows))
+                       _confidence(rows), brief="Nothing")
 
     worst, worst_count = lead.most_common(1)[0]
     kind = why[worst].most_common(1)[0][0]
@@ -238,13 +239,14 @@ def slowdown_blame(rows: list[dict]) -> Insight:
         details.append("Also contributing: " + ", ".join(supporting) + ".")
     drill = chrome.pattern(chrome_led, calm) if worst == chrome.APP else None
     if drill:  # "it's Chrome" is no news; say what was different about Chrome
-        return Insight("blame", title, drill[0], level, drill[1] + details, _confidence(rows), action=drill[2])
+        return Insight("blame", title, drill[0], level, drill[1] + details, _confidence(rows), action=drill[2],
+                       brief=drill[3])
     action = (f"Quit or trim {worst} when your Mac feels slow "
               "(fewer tabs, or restart it if it has been open for days).")
     return Insight("blame", title,
                    f"{worst} was the biggest {kind} user in {_pct(worst_count, moments)} "
                    f"of your {moments} slowdown moments.",
-                   level, details, _confidence(rows), action=action)
+                   level, details, _confidence(rows), action=action, brief=f"Mostly {worst}")
 
 
 # --------------------------------------------------------------------------- 2. RAM verdict
@@ -319,20 +321,20 @@ def ram_verdict(rows: list[dict], memory_total: int) -> Insight:
     # "Not enough" needs breadth (most days) and depth (a real share of the time).
     most_days = n_days >= 3 and len(pressure_days) / n_days >= 0.5 and len(elevated_rows) / n >= 0.10
     if most_days or len(critical_days) >= 2 or p90_swap >= 4 * GB:
-        level = "attention"
+        level, brief = "attention", f"Yes, {_next_tier(gb)} GB next time"
         headline = f"{gb} GB isn't enough for how you work. Your next Mac should have {_next_tier(gb)} GB."
         if trigger:
             details.append(f"{trigger} was the biggest memory user every time, typically "
                            f"{human_bytes(statistics.median(sizes[trigger]))}: trimming it is the free fix.")
         details.append("Until then: close what you're not using, and restart every few days to clear swap.")
     elif pressure_days and trigger and clear_threshold:
-        level = "ok"
+        level, brief = "ok", f"No, {gb} GB is enough"
         headline = f"{gb} GB is enough, except when {trigger} grows past about {_round_half_gb(threshold)}."
         usual = f" It usually sits around {human_bytes(statistics.median(calm))}." if calm else ""
         details.append(f"Every time you ran short, {trigger} was the biggest memory user.{usual} "
                        f"Restart it or close tabs when it passes {_round_half_gb(threshold)}; no new Mac needed.")
     elif pressure_days or p90_swap >= GB or growth >= max(3, n // 50):
-        level = "ok"
+        level, brief = "ok", f"No, {gb} GB is just enough"
         headline = (f"{gb} GB is enough for how you work; you only ran short on a few days."
                     if pressure_days and len(pressure_days) / n_days < 0.5 else
                     f"{gb} GB is just enough: you ran short on {len(pressure_days)} of {n_days} days, but only briefly."
@@ -345,9 +347,10 @@ def ram_verdict(rows: list[dict], memory_total: int) -> Insight:
                        f"{_next_tier(gb)} GB.")
     else:
         level, headline = "good", f"{gb} GB is plenty for how you use this Mac."
+        brief = f"No, {gb} GB is plenty"
         details.append("macOS reports high “memory used” because it caches files; pressure and swap are "
                        "what matter, and yours stay low.")
-    return Insight("ram", title, headline, level, details, _confidence(rows, want_days=7))
+    return Insight("ram", title, headline, level, details, _confidence(rows, want_days=7), brief=brief)
 
 
 # --------------------------------------------------------------------------- 3. battery forecast
@@ -375,7 +378,7 @@ def battery_forecast(rows: list[dict], now: float | None = None) -> Insight | No
             return None
         return Insight("battery", title, f"Battery health: {battery_health(battery_capacity(latest), None)}", "ok",
                        confidence=_confidence(rows, want_days=14),
-                       subline="No forecast: macOS isn't reporting charge cycles.")
+                       subline="No forecast: macOS isn't reporting charge cycles.", brief="No forecast")
     samples = [(ts, b) for ts, b in samples if b.get("cycle_count") is not None]
     now = now or time.time()
     ts_last, b = samples[-1]
@@ -395,7 +398,7 @@ def battery_forecast(rows: list[dict], now: float | None = None) -> Insight | No
     confidence = _confidence(rows, want_days=14)
     if not figures:
         return Insight("battery", title, f"Battery health: {battery_health(None, cycles)}", "ok",
-                       confidence=confidence, subline="No forecast: macOS isn't reporting capacity.")
+                       confidence=confidence, subline="No forecast: macOS isn't reporting capacity.", brief="No forecast")
     health, lowest = max(figures), min(figures)
     # Every outcome leads with the same health line; the forecast goes under it.
     headline = f"Battery health: {battery_health(apple if apple is not None else health, cycles)}"
@@ -404,20 +407,21 @@ def battery_forecast(rows: list[dict], now: float | None = None) -> Insight | No
     if (apple if apple is not None else health) <= APPLE_FLOOR:
         return Insight("battery", title, headline, "attention", [], confidence,
                        f"Apple considers a battery consumed at {APPLE_FLOOR:.0f}% capacity.",
-                       "Consider a battery replacement; it will bring back full runtime.")
+                       "Consider a battery replacement; it will bring back full runtime.",
+                       brief="Worn, consider replacing")
 
     worn = 100 - health
     if worn < WEAR_NOISE <= 100 - lowest and health - lowest >= WEAR_NOISE:
         details.append(f"The raw full-charge reading says {raw:.1f}%, but {other_name} says {other:.1f}%. "
                        "A forecast waits until both show wear.")
         return Insight("battery", title, headline, "ok", details, confidence,
-                       "It's too early to forecast wear: macOS's own figures disagree.")
+                       "It's too early to forecast wear: macOS's own figures disagree.", brief="Too early to forecast")
     if worn < WEAR_NOISE or cycles < 20:
         if len(recent) > 1 and max(recent) - min(recent) >= 0.5:
             details.append(f"Its measured capacity drifts by about ±{(max(recent) - min(recent)) / 2:.1f}% between "
                            "readings, so a forecast waits until wear is clearly larger than that.")
         return Insight("battery", title, headline, "good", details, confidence,
-                       "Healthy, with too little wear to forecast yet.")
+                       "Healthy, with too little wear to forecast yet.", brief="Healthy")
 
     wear = worn / cycles
     pace = wear / TYPICAL_WEAR_PER_CYCLE
@@ -440,15 +444,17 @@ def battery_forecast(rows: list[dict], now: float | None = None) -> Insight | No
         details.append(f"You use about {per_day * 7:.1f} cycles a week.")
         level = "attention" if (eta.timestamp() - now) / DAY < 365 else "good"
         forecast = f"At your pace, it reaches {APPLE_FLOOR:.0f}% capacity around {eta:%B %Y}."
+        brief = f"Good until about {eta:%b %Y}"
     else:
         level = "good" if health >= 90 else "ok"
         forecast = f"Roughly {round(cycles_to_floor, -2):,.0f} more cycles before {APPLE_FLOOR:.0f}% capacity."
+        brief = f"About {round(cycles_to_floor, -2):,.0f} cycles left"
     hot = sum(1 for _, bb in samples if (bb.get("temperature_c") or 0) >= 35)
     if hot / len(samples) >= 0.1:
         details.append(f"The battery was above 35°C in {_pct(hot, len(samples))} of samples; heat is what ages it fastest.")
     if not per_day:
         details.append("A dated forecast appears once there's a week of history with some charging.")
-    return Insight("battery", title, headline, level, details, confidence, forecast)
+    return Insight("battery", title, headline, level, details, confidence, forecast, brief=brief)
 
 
 # --------------------------------------------------------------------------- 4. throttling
@@ -476,18 +482,18 @@ def throttling(rows: list[dict], model: str | None) -> Insight:
 
     share = len(throttled) / n if n else 0
     if not throttled:
-        level = "good"
+        level, brief = "good", "No"
         headline = f"No throttling in {n} samples." + (" Your fanless Air is keeping up." if is_air else "")
     elif share < 0.05:
-        level = "ok"
+        level, brief = "ok", "Now and then"
         headline = f"Occasional throttling ({_pct(len(throttled), n)} of samples)."
     else:
-        level = "attention"
+        level, brief = "attention", "Yes, often"
         headline = f"Your Mac slowed itself down to cool off in {_pct(len(throttled), n)} of samples."
     if throttled and is_air:
         details.append("The Air has no fan, so long exports, builds or games will always throttle eventually. "
                        "A hard, cool surface helps; for sustained heavy work, a MacBook Pro's fan is the real fix.")
-    return Insight("thermal", title, headline, level, details, _confidence(rows))
+    return Insight("thermal", title, headline, level, details, _confidence(rows), brief=brief)
 
 
 # --------------------------------------------------------------------------- all

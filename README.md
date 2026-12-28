@@ -11,11 +11,11 @@ macverdict quietly checks your Mac for about a second every 15 minutes. After a 
 
 It's free, works on any Mac with macOS 12 or later, and nothing it records leaves your Mac.
 
-![macverdict insights](https://raw.githubusercontent.com/anirudhjayaraman/macverdict/main/docs/insights.png)
+![A macverdict report: short answers, a map of when the Mac was slow, and key numbers](https://raw.githubusercontent.com/anirudhjayaraman/macverdict/main/docs/insights.png)
 
 This is a real week on a MacBook Air. **[See the full report](https://anirudhjayaraman.github.io/macverdict/sample-report.html)**.
 
-![macverdict trends over a week](https://raw.githubusercontent.com/anirudhjayaraman/macverdict/main/docs/trends.png)
+![Charts for the week, and memory by app](https://raw.githubusercontent.com/anirudhjayaraman/macverdict/main/docs/trends.png)
 
 ## Install
 
@@ -40,7 +40,7 @@ Start with these three:
 |---|---|
 | `macverdict` | How your Mac is doing right now |
 | `macverdict insights` | Why it's been slow and what to do (best after a few days) |
-| `macverdict report` | The same, as an easy-to-read page with charts |
+| `macverdict report` | The same at a glance, as a page with key numbers and charts |
 
 And when you want more:
 

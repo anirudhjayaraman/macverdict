@@ -65,3 +65,14 @@ rest: process count, total memory and largest page. If they look alike, it says 
 
 Up to and including 0.2.1, samples were deleted after 90 days. Now nothing is deleted unless `history --keep-days` sets a limit.
 Days older than `DETAIL_DAYS` move to the `daily` table in the same transaction that removes their samples.
+
+## The report: numbers and visuals first
+
+The page leads with a verdict, short answers and a map of slow hours, then key numbers and charts. Written
+findings are folded into `<details>`. There is still no JavaScript: hover text is plain `title` attributes.
+
+- **Short answers** come from `Insight.brief`. Every insight needs one, in a few words.
+- **"Slow" and "Short of memory" differ on purpose.** Slow counts memory pressure, sudden swap growth, a busy
+  processor and heat (`slow_moments()`). Short of memory counts pressure alone.
+- **The map** has a square per hour, or per day once the history spans more than five weeks.
+- **Memory by app** shows medians while an app was open, and skips apps seen in under a quarter of samples.

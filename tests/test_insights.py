@@ -298,9 +298,35 @@ def test_report_opens_with_a_plain_summary_and_explains_its_numbers():
 
     worse = page(rough, calm)
     assert "mostly fine, with some slow spells" in worse and "up from 0% in the week before" in worse
-    assert "with 24 of the 24 slow moments" in worse and "What to do" in worse
+    assert worse.count('<i class="slow" title=') == 24 and "What to do" in worse   # one square per slow hour
+    assert "No clear cause" in worse and "When your Mac was slow</span>" in worse
     good = page(calm, rough)
     assert "ran smoothly" in good and "down from 14%" in good and "nothing you need to do" in good
     assert "the week before" not in page(calm, calm[:5])     # too little to compare with
     assert good.count('class="why"') == good.count('class="tile"') + good.count("<svg")
     assert "Battery" not in report.build(calm, make_snapshot(battery=None), [], 7)
+
+
+def test_slow_map_shows_hours_or_days_and_time_asleep():
+    rows = make_rows(days=3, per_day=24, stress=lambda i: {"cpu": 95.0} if i in (5, 6) else {})
+    rows = [r for i, r in enumerate(rows) if not 20 <= i < 30]
+    page = report._slow_map(rows, insights.slow_moments(rows))
+    assert page.count('<i class="slow" title=') == 2 and "05:00: slow in 1 of 1 checks" in page
+    assert page.count("asleep or off") == 10
+    long = make_rows(days=90, per_day=4)
+    page = report._slow_map(long, [])
+    assert page.count("slow in 0 of 4 checks") == 90          # one square a day once hours no longer fit
+
+
+def test_app_bars_skip_rarely_open_apps_and_escape_names():
+    rare = [{"name": "Rare", "rss": 9 * GB, "cpu_percent": 1.0, "processes": 1}]
+    usual = [{"name": "<b>App</b>", "rss": 2 * GB, "cpu_percent": 1.0, "processes": 1}]
+    page = report._app_bars(make_rows(days=1, stress=lambda i: {"apps": rare if i == 0 else usual}))
+    assert "Rare" not in page and "&lt;b&gt;App" in page and "2.0 GB" in page
+    assert "When your Mac was slow" not in page               # nothing slow, so nothing to compare
+
+
+def test_every_insight_has_a_brief_answer():
+    for stress in (lambda i: {}, lambda i: {"pressure": "warn", "state": "serious", "swap": 5 * GB}):
+        for found in insights.build(make_rows(stress=stress), 16 * GB, "MacBook Air"):
+            assert 0 < len(found.brief) <= 40, found.key
